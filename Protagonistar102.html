@@ -1855,8 +1855,8 @@ document.getElementById('pwdSetB').onclick=()=>{
 };
 const getAiUrl=()=>{
   const u=localStorage.getItem('prota_ai_url');
-  const def=['https://ka-2.art','prota_ai.php'].join('/');
-  return (!u||u.indexOf('prota_ai.php')<0)?def:u;
+  const def=['https://metatron.ch','prota_ai.php'].join('/');
+  return (!u||u.indexOf('tausendsassa.metatron.ch')<0)?def:u;
 };
 document.getElementById('aiCfgB').onclick=()=>{
   const u=prompt('URL zur KI-Brücke (prota_ai.php):',getAiUrl());
