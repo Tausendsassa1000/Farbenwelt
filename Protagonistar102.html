@@ -1862,23 +1862,28 @@ document.getElementById('aiCfgB').onclick=()=>{
   const u=prompt('URL zur KI-Brücke (prota_ai.php):',getAiUrl());
   if(u!==null)localStorage.setItem('prota_ai_url',u.trim());
 };
-async function callProtaAI(systemPrompt,messages,fallbackFn){
+async function callProtaAI(systemPrompt,messages,onRetry){
   const url=getAiUrl();
-  if(!url)return fallbackFn();
-  try{
-    const res=await fetch(url,{
-      method:'POST',
-      headers:{'Content-Type':'text/plain;charset=UTF-8'},
-      body:JSON.stringify({system:systemPrompt,messages})
-    });
-    const d=await res.json().catch(()=>({}));
-    if(!res.ok||!d||!d.reply){
-      return fallbackFn()+' [KI-Info HTTP '+res.status+': '+(d.error||'Fehler')+']';
-    }
-    return ortFilterOutput(d.reply);
-  }catch(e){
-    return fallbackFn()+' [KI-Info: '+e.message+']';
+  for(let attempt=1;attempt<=4;attempt++){
+    try{
+      if(attempt>1&&typeof onRetry==='function')onRetry(attempt);
+      const ctrl=new AbortController();
+      const tid=setTimeout(()=>ctrl.abort(),24000);
+      const res=await fetch(url,{
+        method:'POST',
+        headers:{'Content-Type':'text/plain;charset=UTF-8'},
+        body:JSON.stringify({system:systemPrompt,messages}),
+        signal:ctrl.signal
+      });
+      clearTimeout(tid);
+      const d=await res.json().catch(()=>({}));
+      if(res.ok&&d&&d.reply&&!d.reply.startsWith('{"error"')){
+        return ortFilterOutput(d.reply);
+      }
+    }catch(e){}
+    await new Promise(r=>setTimeout(r,attempt*1100));
   }
+  return '';
 }
 
 const txtModal=document.getElementById('txtModal'),txtList=document.getElementById('txtList');
@@ -2743,131 +2748,116 @@ function openAufstellung(){
     const waitEl=document.createElement('div');waitEl.style.cssText='background:#1e3a5f;padding:5px 8px;border-radius:6px;font-style:italic;color:#cbd5e1';
     waitEl.textContent=bdSparOppPos+' reagiert …';log.appendChild(waitEl);log.scrollTop=log.scrollHeight;
     const sys='Du spielst im Protagonistar-Aufstellungs-Sparring realistisch das Gegenüber in der formalen Position "'+bdSparOppPos+'" im Szenario "'+bdSparScen+'". Deine innere PRO-Rolle ist Pol '+bdSparOppPol+' ('+proNames.at(bdSparOppPol)+', Merkmale: '+getStory('attr_'+bdSparOppPol).split(',').slice(0,8).join(', ')+'). Reagiere situativ, menschlich und ohne Fachjargon auf die Haltung des Users (Schweizer Rechtschreibung ss statt ß, max. 3 Sätze).';
-    const rep=await callProtaAI(sys,bdSparChat.slice(-8),()=>bdSparReply(t));
-    bdSparChat.push({role:'assistant',content:rep});
-    waitEl.style.fontStyle='normal';waitEl.style.color='#f8fafc';waitEl.textContent=rep;log.scrollTop=log.scrollHeight;
+    const rep=await callProtaAI(sys,bdSparChat.slice(-8),att=>{waitEl.textContent='Verbindung wird wiederhergestellt (Versuch '+att+'/4) …';});
+    const finalRep=rep||'Die Verbindung konnte gerade nicht hergestellt werden. Bitte sende deine Nachricht noch einmal.';
+    if(rep)bdSparChat.push({role:'assistant',content:finalRep});
+    waitEl.style.fontStyle='normal';waitEl.style.color='#f8fafc';waitEl.textContent=finalRep;log.scrollTop=log.scrollHeight;
   };
   if(!bdRaf)drawBoardLoop();
 }
 document.getElementById('tabBoardB').onclick=openAufstellung;
 
-let ortPhase='is_intro',ortChat=new Array(),ortNotes=new Array(),ortTopic='',ortKeywords=new Array(),ortGoal='',ortGoalValid=false,ortIsStep=0,ortThinking=false,ortRound=1,ortRtSub=1,ortRtIdx=0,ortRtTimer=null,ortRtLines=new Array(),ortRating=0,ortLastTech='open';
+let ortPhase='cube_init',ortSafeAck=false,ortChat=new Array(),ortGoalText='',ortRound=1,ortRtSub=1,ortRtIdx=0,ortRtTimer=null,ortRtLines=new Array(),ortRating=0,ortComment='',ortRetryInfo='';
 const ortColorNames=Array.of('','Rot','Blau','Magenta','Schwarz','Weiss','Grün','Yellow','Cyan');
-const ortAcademyBriefing=Array.of(
-  'Literatur-Fundament: Tom Andersen, Steve de Shazer, Insoo Kim Berg, Gunther Schmidt, Günter Bamberger, Sonja Radatz, Fritz B. Simon, Carmen Kindl-Beilfuss, Richard Bandler & John Grinder.',
-  'Rolle 9 (Interviewer · Neutrales Zentrum 50/50/50): Verlangsamend, allparteilich, nicht belehrend, ohne Fachjargon oder Quellen-Zitate im Gespräch.',
-  'Ziel-Standard: Positiv formuliert (was stattdessen da sein soll), konkret beobachtbar und im eigenen Einflussbereich – erst nach echter Situationsklärung.',
-  'Reflecting Team (8 Farben ohne Titel): Spricht ausschliesslich untereinander im Konjunktiv, greift konkrete Inhalte aus dem Gespräch auf und bezieht sich in Runde 2 per Farbe aufeinander.'
+const resCubeScales=Array.of(null,
+  {id:1,pol:1,col:'Rot',title:'Akzeptanz & Abgeben von Verantwortung',desc:'Vertrauen ins Gelingen, Gelassenheit, Loslassen können'},
+  {id:2,pol:2,col:'Blau',title:'Empathie & Mitgefühl',desc:'Mitgefühl mit sich selbst und anderen, tiefes Zuhören'},
+  {id:3,pol:3,col:'Magenta',title:'Selbstverwirklichung & Ausdruckskraft',desc:'Kreativität, eigener Weg, persönliche Sichtbarkeit'},
+  {id:4,pol:4,col:'Schwarz',title:'Realismus & Ressourcen-Sicherheit',desc:'Bodenhaftung, Pragmatismus, bewährte Werte & Halt'},
+  {id:5,pol:5,col:'Weiss',title:'Lösungs- & Zukunftsorientierung',desc:'Weitsicht, Klarheit, neue Perspektiven entwickeln'},
+  {id:6,pol:6,col:'Grün',title:'Netzwerkorientierung & Zugehörigkeit',desc:'Verbundenheit, Unterstützung im Umfeld & Team'},
+  {id:7,pol:7,col:'Yellow',title:'Optimismus & Freiheitsgefühl',desc:'Leichtigkeit, Freude, Beweglichkeit & Spielraum'},
+  {id:8,pol:8,col:'Cyan',title:'Selbstwirksamkeit & (Selbst-)Fürsorge',desc:'Verantwortung übernehmen, handeln, für sich sorgen'},
+  {id:9,pol:0,col:'Mitte',title:'Regulations- & Ausgleichsfähigkeit',desc:'Innere Balance, Steuerungsfähigkeit im Alltag'}
 );
-const ortQStock={
-  open:Array.of(
-    'Nimm dir gerne alle Zeit, die du brauchst: Worum geht es in deiner Situation konkret, und was beschäftigt dich daran im Alltag am meisten?',
-    'Wenn du an einen typischen Moment aus dieser Situation denkst: Was genau passiert da – und was löst das in dir aus?'
-  ),
-  exception:Array.of(
-    'Wann gab es in letzter Zeit einen kleinen Moment – und sei er noch so kurz –, in dem es ein wenig leichter oder anders lief? Was war da anders?',
-    'Wenn die Belastung nicht durchgehend genau gleich stark ist: Was unterscheidet die ruhigeren Momente von den schwierigen?'
-  ),
-  agency:Array.of(
-    'Angenommen, die anderen Beteiligten blieben vorerst genau so, wie sie sind: Woran würdest du merken, dass es für dich selbst trotzdem stimmiger wird?',
-    'Worauf hast du in dieser Situation selbst unmittelbaren Einfluss – auch wenn es zunächst nur deine eigene Haltung, Klarheit oder Grenze betrifft?'
-  ),
-  scale:Array.of(
-    'Wenn 10 bedeutet, dass dein Anliegen für dich stimmig gelöst ist, und 0 das Gegenteil: Wo stehst du heute ungefähr – und was ist bereits da, dass es nicht bei 0 liegt?',
-    'Was wäre für dich ein einziger, realistischer nächster Schritt – so, dass sich die Situation um einen kleinen Punkt verbessert?'
-  ),
-  miracle:Array.of(
-    'Stell dir vor, diese Situation hätte sich für dich gut geklärt: Woran genau würdest du im Alltag als Erstes erkennen, dass es jetzt stimmt?',
-    'Wenn wir heute ein gutes Stück Klarheit gewinnen: Was möchtest du ab morgen konkret anders erleben oder tun?'
-  ),
-  clarifyGoal:Array.of(
-    'Es ist völlig in Ordnung, wenn das Ziel noch nicht fertig vor dir liegt. Lass uns gemeinsam schauen: Was möchtest du statt der jetzigen Belastung mehr erleben?',
-    'Wenn du dir einen Wunsch für diese Situation erlaubst – noch ganz unfertig: In welche Richtung sollte sich etwas bewegen?'
-  )
-};
-const ortLenses=Array.of(null,
-  {s1:'Mir ist beim Zuhören aufgefallen, wie viel Sehnsucht nach einem geschützten Raum und etwas Entlastung in dieser Schilderung mitschwingt.',q:'Ich frage mich, wo im Alltag schon kleine Inseln zum Durchatmen möglich wären.',s2:'Was Schwarz über die bisherigen Gewohnheiten erwähnt hat, verbindet sich für mich mit der Frage, wie viel Sicherheit jemand braucht, um überhaupt loslassen zu können.'},
-  {s1:'Mir fällt auf, wie sorgfältig und genau hier hingeschaut wird, anstatt dem Thema auszuweichen.',q:'Ich frage mich, welcher eine Kernpunkt gerade die volle Aufmerksamkeit verdient, damit sich nicht alles gleichzeitig lösen muss.',s2:'Wenn ich höre, was Weiss über neue Sichtweisen sagt, denke ich: Manchmal entsteht Klarheit gerade durch das Weglassen von Nebenschauplätzen.'},
-  {s1:'Ich habe wahrgenommen, dass hinter dem Ringen auch ein eigener Massstab steht – etwas, das nicht einfach der Erwartung anderer folgen möchte.',q:'Könnte es sein, dass genau in dieser Eigenständigkeit ein wichtiger Hinweis für das Ziel liegt?',s2:'Der Gedanke von Grün zur Einbettung bringt mich darauf, wie spannend das Spannungsfeld zwischen eigenem Weg und Zugehörigkeit hier wirkt.'},
-  {s1:'Mir ist aufgefallen, dass bestehende Werte, Gewohnheiten oder Verpflichtungen hier eine tragende Rolle spielen und nicht leichtfertig aufgegeben werden.',q:'Ich frage mich, was an dem Bisherigen sich eigentlich bewährt hat und bewahrt werden darf.',s2:'Was Rot über Entlastung gesagt hat, ergänzt für mich die Frage: Welche alten Regeln dienen heute noch – und welche dürfen behutsam angepasst werden?'},
-  {s1:'Beim Zuhören entstand bei mir der Eindruck, dass der Blick von aussen auf das eigene Muster bereits begonnen hat.',q:'Ich frage mich, welcher Unterschied den grössten Hebel hätte, wenn man ihn wie ein kleines Experiment ausprobiert.',s2:'Wenn ich die Beobachtungen von Blau und Schwarz zusammennehme, frage ich mich, welche neue Perspektive beide Seiten verbinden könnte.'},
-  {s1:'Mir fällt auf, wie stark auch die Wirkung auf andere Menschen und das Miteinander in den Gedanken präsent ist.',q:'Ich frage mich, wer im Umfeld ein hilfreicher Resonanzpartner sein könnte, wenn man ihn ins Vertrauen zieht.',s2:'Was Magenta zur Eigenständigkeit bemerkt hat, regt mich an zu fragen: Wie gelingt Verbindung, ohne sich selbst dabei zu verlieren?'},
-  {s1:'Ich habe gehört, wie eng der Spielraum sich momentan anfühlt – und gleichzeitig sucht die Person aktiv nach neuen Möglichkeiten.',q:'Ich frage mich, welche unerwartete oder leichtere Variante bisher noch gar nicht erlaubt schien.',s2:'Der Hinweis von Cyan auf konkrete Schritte bringt mich auf die Idee, ob nicht schon ein kleines, spielerisches Ausprobieren neuen Schwung bringt.'},
-  {s1:'Mir ist aufgefallen, dass die Person das Thema nicht einfach erduldet, sondern aktiv in die Hand nimmt, um Orientierung zu gewinnen.',q:'Ich frage mich, welche klare Entscheidung oder Grenze jetzt am meisten Entlastung bringen würde.',s2:'Was Yellow über neue Spielräume gesagt hat, verbindet sich für mich mit der Frage: Wo darf jetzt bewusst Richtung gegeben werden?'}
-);
+let resCubeState=resCubeScales.map(s=>s?{id:s.id,pre:5,dir:'keep',post:5}:null);
+let resSitPre=5,resSitPost=5;
+
+
 function ortFilterOutput(txt){return txt.replace(/(enorme innere kraft|eindrücklich|grossartig|fantastisch|unglaublich)/gi,'bemerkenswert');}
-function ortExtractKeywords(txt){
-  const stop=/^(aber|alle|alles|also|auch|beim|bin|bist|bitte|dabei|dadurch|dafür|damit|dann|darf|dass|dein|deine|dem|den|der|des|dich|die|dies|diese|diesem|diesen|dieser|dir|doch|dort|durch|ein|eine|einem|einen|einer|eines|einfach|etwas|euch|für|ganz|gar|gehen|geht|genau|gerade|gern|gerne|gibt|habe|haben|hat|hier|ich|ihm|ihn|ihr|ihre|immer|ins|ist|jetzt|kann|kein|keine|können|man|mehr|mein|meine|mich|mir|mit|nach|nicht|nichts|noch|nun|nur|oder|ohne|schon|sehr|sein|seine|sich|sie|sind|soll|sondern|sonst|über|und|uns|unter|viel|vom|von|vor|wann|war|was|weil|weiss|weiß|weiter|wenn|wer|wie|wieder|will|wird|wirklich|wo|wollte|würde|zum|zur|zwar)$/i;
-  txt.replace(/[.,!?;:„“"()]/g,' ').split(/\s+/).forEach(w=>{
-    if(w.length>=4&&!stop.test(w)&&ortKeywords.indexOf(w)<0)ortKeywords.push(w);
+function resCubeSummaryText(){
+  const chg=new Array(),keep=new Array();
+  for(let i=1;i<=9;i++){
+    const s=resCubeScales.at(i),st=resCubeState.at(i);
+    if(st.dir==='more')chg.push(s.id+' '+s.title+' (aktuell '+st.pre+'/9 → Ziel: MEHR)');
+    else if(st.dir==='less')chg.push(s.id+' '+s.title+' (aktuell '+st.pre+'/9 → Ziel: WENIGER)');
+    else keep.push(s.id+' '+s.title+' ('+st.pre+'/9, beibehalten)');
+  }
+  const sitLbl=resSitPre<=3?'belastend':(resSitPre>=7?'belebend':'ausgewogen');
+  return 'Situations-Einschätzung: '+resSitPre+'/9 ('+sitLbl+').\nVeränderungs-Ziele (GAS): '+(chg.length?chg.join('; '):'Noch offen')+'.\nStabile Basis (beibehalten): '+(keep.length?keep.join('; '):'Keine')+'.';
+}
+function ortSystemPromptIS(){
+  return 'Du führst im Protagonistar Online-Reflektion-Team ein ruhiges Gespräch auf Augenhöhe. Grundhaltung: Nur Fähigkeiten betrachten (keine Mankos). Jeder ist Experte für sein eigenes Leben. Ausgangslage:\n'+resCubeSummaryText()+'\n'
+    +(ortRound===1?'Runde 1: Breite die Situation klar aus (kaum zirkuläre Fragen nach Auswirkungen), würdige stabile „beibehalten“-Bereiche und kläre konkrete schrittweise Veränderungen in den Ziel-Skalen.':'Runde '+ortRound+': Greife Eindrücke aus dem Team auf; nutze bei Bedarf behutsam Ausnahmen oder Reframing.')
+    +' Stil: Natürliches Schweizer Hochdeutsch (ss), keine Fachbegriffe, keine Lobeshymnen, kein „Ich frage mich“. Max. 3 Sätze.';
+}
+function ortSystemPromptRT(subRound){
+  const focus=resCubeScales.slice(1,9).map(s=>{const st=resCubeState.at(s.id);return s.col+' (Skala '+s.id+' '+s.title+', Stand '+st.pre+'/9, '+(st.dir==='more'?'ZIEL: MEHR':(st.dir==='less'?'ZIEL: WENIGER':'STABILE BASIS'))+')';}).join('\n');
+  return subRound===1
+    ?'Runde 1 Reflecting Team (8 Farben ohne Titel: Weiss, Rot, Cyan, Magenta, Grün, Blau, Yellow, Schwarz). Jede Farbe achtet auf ihre Resilienz-Fähigkeit und unterstützt die Ziele:\n'+focus+'\nRegeln: Sprecht untereinander über Schilderung und Zielerreichung (keine Ratschläge). Direkte natürliche Sprache (kein doppeltes „würde … würde“, kein „Ich frage mich“). Besonderes nur bei echtem Anlass hervorheben. Schweizer Rechtschreibung (ss). Exakt 8 Zeilen: FARBE: Text (je 2 Sätze).'
+    :'Teil 2 Reflecting Team: Die 8 Farben (Weiss, Rot, Cyan, Magenta, Grün, Blau, Yellow, Schwarz) sprechen vertiefend untereinander über Teil 1 und die Ziele:\n'+focus+'\nRegeln: Jede Farbe bezieht sich per Farbname auf eine andere Stimme, stellt dezente Hypothesen auf, vermeidet „Ich frage mich“ und Doppel-Konjunktiv. Schweizer Rechtschreibung (ss). Exakt 8 Zeilen: FARBE: Text (je 2 Sätze).';
+}
+function parseRtResponse(raw){
+  const parsed=new Array();
+  if(!raw)return parsed;
+  raw.split('\n').forEach(ln=>{
+    const m=ln.replace(/\*\*/g,'').match(/^(Rot|Blau|Magenta|Schwarz|Weiss|Grün|Yellow|Cyan)\s*:\s*(.+)$/i);
+    if(m){const p=ortColorNames.findIndex(x=>x.toLowerCase()===m.at(1).toLowerCase());if(p>0)parsed.push({pol:p,name:ortColorNames.at(p),col:poleCols.at(p),txt:m.at(2).trim()});}
   });
-  if(ortKeywords.length>8)ortKeywords=ortKeywords.slice(-8);
+  return parsed;
 }
-function ortCheckGoalQuality(txt){
-  const t=txt.trim(),low=t.toLowerCase();
-  if(!ortTopic||ortTopic.length<15)return {ok:false,reason:'no_topic'};
-  if(t.indexOf('?')>=0)return {ok:false,reason:'question'};
-  if(t.length<14)return {ok:false,reason:'short'};
-  if(/(weiss nicht|weiß nicht|noch nicht genau|keine ahnung|egal|mal schauen|unbekannt|nichts|genervt|hörst mir nicht|noch gar nicht|richtig bin)/.test(low))return {ok:false,reason:'unclear'};
-  if(/^(nicht |kein |keine |nie mehr |weniger )/.test(low)&&t.split(' ').length<6)return {ok:false,reason:'neg'};
-  if(/(er soll|sie soll|die anderen sollen|müssen sich ändern)/.test(low))return {ok:false,reason:'other'};
-  return {ok:true,reason:'valid'};
-}
-function ortPickQ(cat){
-  const arr=ortQStock[cat]||ortQStock.open;
-  const learn=JSON.parse(localStorage.getItem('prota_ort_learn')||'{}');
-  const idx=(ortNotes.length+(learn[cat]||0))%arr.length;
-  ortLastTech=cat;return arr.at(idx);
-}
-function ortModeratorReply(userTxt){
-  const t=userTxt.trim(),low=t.toLowerCase();
-  if(/(genervt|hörst mir nicht|hoerst mir nicht|nicht zu|noch gar nicht erzählt|schablonen|roboter|maschine|wiederholst)/.test(low)){
-    ortIsStep=0;ortGoalValid=false;
-    return 'Du hast recht – entschuldige bitte, da bin ich zu schnell über dich hinweggegangen. Ich lasse alle vorbereiteten Schritte beiseite und höre dir jetzt in Ruhe zu: Was genau beschäftigt dich, und was möchtest du hier erzählen?';
-  }
-  if(t.indexOf('?')>=0||/(wieso|warum|aufgenommen|gespeichert|kamera|daten|datenschutz|wer liest)/.test(low)){
-    return 'Danke für deine Rückfrage – gut, dass du nachfragst: Hier wird nichts aufgezeichnet, keine Kamera genutzt und nichts an einen Server gesendet. Alles bleibt ausschliesslich lokal auf deinem Gerät. Nimm dir gern alle Zeit: Was führt dich heute hierher?';
-  }
-  if(ortIsStep===0&&/(weiss nicht|weiß nicht|richtig bin|keine ahnung|unsicher|schwer zu sagen)/.test(low)){
-    return 'Es ist völlig in Ordnung, wenn du noch nicht weisst, ob du hier richtig bist – du musst noch nichts fertig formuliert haben. Erzähl einfach in ganz eigenen Worten, was dich im Moment beschäftigt oder belastet.';
-  }
-  ortNotes.push(t);
-  ortExtractKeywords(t);
-  if(t.length>=15&&!/(genervt|richtig bin|aufgenommen)/.test(low)){
-    ortTopic=ortTopic?(ortTopic+' · '+t):t;
-  }
-  const kw=ortKeywords.length?ortKeywords.slice(-2).join(' und '):'';
-  const echo=kw?('Wenn ich auf das schaue, was du zu „'+kw+'“ beschreibst: '):'Danke, dass du das teilst. ';
-  const isAbs=/(immer|nie|alles|nichts|komplett|versagt|hoffnungslos|unmöglich)/.test(low);
-  const isOther=/(er soll|sie soll|die anderen|müssen sich|damit er|damit sie|ändern sich)/.test(low);
-  if(ortIsStep===0){ortIsStep=1;return echo+ortPickQ(isAbs?'exception':(isOther?'agency':'open'));}
-  if(ortIsStep===1){ortIsStep=2;return echo+(isAbs?ortPickQ('exception'):(isOther?ortPickQ('agency'):ortPickQ('scale')));}
-  if(ortIsStep===2){ortIsStep=3;return echo+ortPickQ('miracle');}
-  const chk=ortCheckGoalQuality(t);
-  if(!chk.ok){
-    ortGoalValid=false;
-    if(chk.reason==='no_topic'){ortIsStep=0;return 'Bevor wir ein Ziel festlegen, möchte ich deine Situation erst wirklich verstehen. Worum geht es dir konkret?';}
-    if(chk.reason==='unclear')return 'Danke für deine Offenheit – genau dafür nehmen wir uns hier Zeit. '+ortPickQ('clarifyGoal');
-    if(chk.reason==='neg')return 'Du beschreibst, was weniger werden soll. Was genau wäre stattdessen da, wenn es für dich stimmig läuft?';
-    if(chk.reason==='other')return 'Das betrifft stark das Verhalten anderer. Wie könnte das Ziel lauten, wenn es ganz in deiner eigenen Hand liegt?';
-    return 'Magst du in einem eigenen Satz formulieren, was am Ende dieses Gesprächs für dich konkret hilfreich oder klarer wäre?';
-  }
-  ortGoal=t;ortGoalValid=true;
-  return 'Ich fasse dein Ziel für das Reflecting Team zusammen: „'+ortGoal+'“. Wenn dieser Wortlaut für dich stimmt, übergebe ich jetzt an unsere acht Reflektoren – oder wir feilen noch daran.';
-}
-function buildOrtDiscussion(subRound){
-  const lines=new Array(),order=Array.of(5,1,8,3,6,2,7,4);
-  const kw1=ortKeywords.at(0)||'dieses Anliegen',kw2=ortKeywords.at(1)||ortKeywords.at(0)||'die Situation';
-  order.forEach((p,idx)=>{
-    const lens=ortLenses.at(p);
-    const anchor=idx%2===0?('Mit Blick auf „'+kw1+'“: '):('Wenn ich an „'+kw2+'“ denke: ');
-    const bodyTxt=subRound===1?(anchor+lens.s1+' <i>'+lens.q+'</i>'):(lens.s2);
-    lines.push({pol:p,name:ortColorNames.at(p),col:poleCols.at(p),txt:ortFilterOutput(bodyTxt)});
-  });
-  return lines;
-}
+
 function containsPiiHint(txt){
   return /(@|www\.|http|\+41|\+49|07[6-9]|strasse|str\.|gasse|platz|herr |frau )/i.test(txt);
+}
+function renderResCubeInit(body){
+  let rows='';
+  for(let i=1;i<=9;i++){
+    const s=resCubeScales.at(i),st=resCubeState.at(i),dc=i<=8?poleCols.at(i):'#94a3b8';
+    rows+='<div style="background:#0f172a;border:1px solid #334155;border-radius:8px;padding:7px 9px;display:flex;flex-direction:column;gap:4px">'
+      +'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px"><div><span style="display:inline-block;width:9px;height:9px;border-radius:50%;background:'+dc+';border:1px solid #fff;margin-right:6px"></span><b>'+i+'. '+s.title+'</b> <span style="font-size:11px;color:#94a3b8">('+s.desc+')</span></div>'
+      +'<select class="rcDirSel" data-id="'+i+'" style="width:auto;font-size:12px;padding:2px 6px"><option value="keep"'+(st.dir==='keep'?' selected':'')+'>● Beibehalten</option><option value="more"'+(st.dir==='more'?' selected':'')+'>▲ Mehr davon</option><option value="less"'+(st.dir==='less'?' selected':'')+'>▼ Weniger davon</option></select></div>'
+      +'<div style="display:flex;align-items:center;gap:8px"><span style="font-size:11px;color:#94a3b8">1</span><input type="range" class="rcPreRng" data-id="'+i+'" min="1" max="9" step="1" value="'+st.pre+'" style="flex:1;accent-color:#38bdf8"><span style="font-size:11px;color:#94a3b8">9</span><span id="rcVal'+i+'" style="min-width:2em;text-align:center;font-weight:700;background:#1e293b;border-radius:4px;padding:1px 5px">'+st.pre+'</span></div></div>';
+  }
+  body.innerHTML='<div class="pkWrap"><div class="pkCard" style="display:flex;flex-direction:column;gap:8px"><h2 style="margin:0;color:#38bdf8">Online-Reflektion-Team · Resilienz-Würfel</h2>'
+    +'<p style="font-size:13px;margin:0">Wir betrachten ausschliesslich Fähigkeiten und deine Ziele – du allein entscheidest, ob und was sich verändern soll.</p>'
+    +'<div style="background:rgba(180,83,9,0.22);border:1px solid #f59e0b;border-radius:8px;padding:8px;font-size:12px"><b>Wichtiger Hinweis:</b> Kein Ersatz für ärztliche/therapeutische Hilfe. Bei akuter Notlage sofort Hilfe holen: <b>Tel. 143</b>, <b>Tel. 147</b> oder <b>Notruf 144</b>. Bitte keine echten Namen eingeben.</div>'
+    +'<label style="display:flex;align-items:center;gap:8px;font-size:12.5px"><input type="checkbox" id="ortSafeChk"'+(ortSafeAck?' checked':'')+'><span>Hinweis gelesen – Reflektion starten</span></label></div>'
+    +'<div class="pkCard" style="display:flex;flex-direction:column;gap:7px"><b style="color:#38bdf8">Standortbestimmung (1 = wenig · 9 = ideales Niveau)</b>'+rows+'<div id="rcSitSlot"></div></div></div>';
+  bindResCubeEvents(body);
+}
+function bindOrtTalkEvents(){
+  const lb=document.getElementById('ortLogBox');if(lb)lb.scrollTop=lb.scrollHeight;
+  document.getElementById('ortBackCubeB').onclick=()=>{ortPhase='cube_init';openReflectingTeam();};
+  document.getElementById('ortSendB').onclick=async()=>{
+    const inp=document.getElementById('ortMsgInp'),t=inp.value.trim();if(!t)return;
+    inp.value='';ortChat.push({role:'usr',txt:t});ortRetryInfo='…';openReflectingTeam();
+    const rep=await callProtaAI(ortSystemPromptIS(),ortChat.map(m=>({role:m.role==='mod'?'assistant':'user',content:m.txt})),att=>{ortRetryInfo='Verbindung wird wiederhergestellt (Versuch '+att+'/4) …';openReflectingTeam();});
+    ortRetryInfo='';ortChat.push({role:'mod',txt:rep||'Die Verbindung war kurz unterbrochen. Bitte sende deine Nachricht noch einmal.'});openReflectingTeam();
+  };
+  const dc=document.getElementById('ortDirectCloseB');if(dc)dc.onclick=()=>{ortPhase='gas_post';openReflectingTeam();};
+  const tr=document.getElementById('ortToRtB');if(tr)tr.onclick=async()=>{
+    ortRtSub=1;ortRtLines=new Array();ortRtIdx=0;ortRetryInfo='Die acht Farben sammeln ihre Eindrücke …';ortPhase='rt_talk';openReflectingTeam();
+    const transcript='Standortbestimmung:\n'+resCubeSummaryText()+'\n\nGespräch:\n'+ortChat.map(m=>(m.role==='mod'?'Interviewer: ':'Gast: ')+m.txt).join('\n');
+    const raw=await callProtaAI(ortSystemPromptRT(1),[{role:'user',content:transcript}],att=>{ortRetryInfo='Verbindung wird wiederhergestellt (Versuch '+att+'/4) …';if(ortPhase==='rt_talk')openReflectingTeam();});
+    const parsed=parseRtResponse(raw);ortRetryInfo='';if(parsed.length>=4){ortRtLines=parsed;ortRtIdx=1;}if(ortPhase==='rt_talk')openReflectingTeam();
+  };
+}
+function bindResCubeEvents(body){
+  document.getElementById('rcSitSlot').innerHTML='<div style="background:#0f172a;border:1px solid #38bdf8;border-radius:8px;padding:8px 10px"><b>10. Momentane Situations-Einschätzung</b>'
+    +'<div style="display:flex;align-items:center;gap:8px;margin-top:4px"><span style="font-size:11px;color:#fca5a5">1 belastend</span><input type="range" id="rcSitRng" min="1" max="9" step="1" value="'+resSitPre+'" style="flex:1;accent-color:#38bdf8"><span style="font-size:11px;color:#86efac">9 belebend</span><span id="rcSitVal" style="min-width:2em;text-align:center;font-weight:700;background:#1e293b;border-radius:4px;padding:1px 5px">'+resSitPre+'</span></div></div>'
+    +'<div style="display:flex;justify-content:flex-end;margin-top:8px"><button id="ortStartTalkB" class="tbtn on" style="padding:8px 14px">▶ Gespräch beginnen</button></div>';
+  body.querySelectorAll('.rcPreRng').forEach(r=>{r.oninput=()=>{const id=+r.getAttribute('data-id'),v=+r.value;resCubeState.at(id).pre=v;resCubeState.at(id).post=v;document.getElementById('rcVal'+id).textContent=v;};});
+  body.querySelectorAll('.rcDirSel').forEach(s=>{s.onchange=()=>{resCubeState.at(+s.getAttribute('data-id')).dir=s.value;};});
+  document.getElementById('rcSitRng').oninput=e=>{resSitPre=+e.target.value;resSitPost=resSitPre;document.getElementById('rcSitVal').textContent=resSitPre;};
+  document.getElementById('ortSafeChk').onchange=e=>{ortSafeAck=e.target.checked;};
+  document.getElementById('ortStartTalkB').onclick=()=>{
+    if(!ortSafeAck){alert('Bitte bestätige kurz den Hinweis oben.');return;}
+    const tg=resCubeScales.slice(1).filter(s=>resCubeState.at(s.id).dir!=='keep').map(s=>(resCubeState.at(s.id).dir==='more'?'Mehr ':'Weniger ')+s.title);
+    ortGoalText=tg.length?tg.join(', '):'Situationsklärung & Orientierung';
+    if(!ortChat.length)ortChat.push({role:'mod',txt:'Willkommen. '+(tg.length?'Du hast bei '+tg.join(' und ')+' eine Veränderung gewählt. ':'')+'Worum geht es in deiner Situation konkret, und was möchtest du hier zuerst ausbreiten?'});
+    ortPhase='is_talk';openReflectingTeam();
+  };
 }
 function openReflectingTeam(){
   const body=document.getElementById('psyBody');
@@ -2875,141 +2865,61 @@ function openReflectingTeam(){
   document.getElementById('tabBoardB').classList.remove('on');
   document.getElementById('tabRtB').classList.add('on');
   clearTimeout(ortRtTimer);
-  if(ortPhase==='is_intro'){
-    if(!ortChat.length)ortChat.push({role:'mod',txt:'Willkommen im Online-Reflektion-Team (ORT). Ich begleite dich als neutraler Interviewer (Rolle 9). Wir nehmen uns zuerst in Ruhe Zeit, deine Situation zu verstehen und ein klares, für dich stimmiges Sitzungsziel zu formulieren. Unsere acht Team-Stimmen hören währenddessen aufmerksam zu. Hinweis: Dieses Angebot ersetzt keine Live-Therapie – bitte gib keine echten Namen oder identifizierbaren Daten ein.'});
-    let logHtml='';
-    ortChat.forEach(m=>{
-      const bg=m.role==='mod'?'#0f172a':'#1e3a5f',lbl=m.role==='mod'?'Interviewer (Rolle 9 · IS)':'Du';
-      logHtml+='<div style="background:'+bg+';border-left:4px solid '+(m.role==='mod'?'#38bdf8':'#fbbf24')+';border-radius:8px;padding:9px 11px;font-size:13px;line-height:1.45"><b>'+lbl+':</b> '+m.txt+'</div>';
-    });
-    if(ortThinking)logHtml+='<div style="background:#0f172a;border-left:4px solid #94a3b8;border-radius:8px;padding:9px 11px;font-size:12.5px;color:#cbd5e1;font-style:italic">Rolle 9 hört nach, prüft das Gesagte in Ruhe und formuliert eine Anschlussfrage …</div>';
-    const confirmBar=(ortGoalValid&&!ortThinking)?('<div style="display:flex;gap:8px;flex-wrap:wrap;background:#0f172a;padding:8px;border-radius:8px;border:1px solid #38bdf8">'
-      +'<span style="font-size:12px;flex:1">Geprüftes Sitzungsziel: <b>„'+ortGoal+'“</b></span>'
-      +'<button id="ortConfirmGoalB" class="tbtn on">✓ Ziel bestätigen &amp; ins Reflecting Team übergeben</button></div>'):'';
+  if(ortPhase==='cube_init'){
+    renderResCubeInit(body);
+    return;
+  }
+  if(ortPhase==='is_talk'){
+    let logHtml=ortChat.map(m=>'<div style="background:'+(m.role==='mod'?'#0f172a':'#1e3a5f')+';border-left:4px solid '+(m.role==='mod'?'#38bdf8':'#fbbf24')+';border-radius:8px;padding:9px 11px;font-size:13.5px;line-height:1.45">'+m.txt+'</div>').join('');
+    if(ortRetryInfo)logHtml+='<div style="font-size:12px;color:#fbbf24;padding:4px 8px">'+ortRetryInfo+'</div>';
+    const canHand=ortChat.filter(m=>m.role==='usr').length>=1;
     body.innerHTML='<div class="pkWrap"><div class="pkCard" style="display:flex;flex-direction:column;gap:8px">'
-      +'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px"><b style="color:#38bdf8">1. Interview-System (IS · Rolle 9)</b><button id="ortBriefB" class="tbtn" style="padding:2px 8px;font-size:11px!important">◈ Protagonistar-Akademie</button></div>'
-      +'<div id="ortBriefBox" style="display:none;background:#0f172a;border:1px solid #334155;border-radius:8px;padding:8px;font-size:11.5px;color:#cbd5e1">'+ortAcademyBriefing.map(x=>'• '+x).join('<br>')+'</div>'
-      +'<div style="display:flex;flex-direction:column;gap:6px;max-height:42dvh;overflow-y:auto">'+logHtml+'</div>'
-      +confirmBar
-      +'<div style="display:flex;gap:6px">'
-      +'<textarea id="ortMsgInp" rows="2" '+(ortThinking?'disabled':'')+' style="flex:1;background:#0f172a;color:#f8fafc;border:1px solid #475569;border-radius:8px;padding:7px;font-size:14px" placeholder="Nimm dir Zeit für deine Antwort (ohne echte Namen)..."></textarea>'
-      +'<button id="ortSendB" class="tbtn on" '+(ortThinking?'disabled':'')+'>Senden</button></div></div></div>';
-    document.getElementById('ortBriefB').onclick=()=>{const bx=document.getElementById('ortBriefBox');bx.style.display=bx.style.display==='none'?'block':'none';};
-    document.getElementById('ortSendB').onclick=async()=>{
-      const t=document.getElementById('ortMsgInp').value.trim();if(!t||ortThinking)return;
-      ortChat.push({role:'usr',txt:t});ortThinking=true;openReflectingTeam();
-      const localFb=ortModeratorReply(t);
-      const msgs=ortChat.map(m=>({role:m.role==='mod'?'assistant':'user',content:m.txt}));
-      const sys='Du bist Interviewer (Rolle 9, neutrales Zentrum 50/50/50) im Protagonistar Online-Reflektion-Team (systemisch-lösungsorientiert nach Andersen, de Shazer, Gunther Schmidt, Radatz). Regeln: Verlangsamend, allparteilich, niemals belehrend, KEINE Autorennamen oder Fachbegriffe nennen, KEIN künstliches Loben. Frage erst nach echter Situationsklärung nach einem positiv formulierten, beobachtbaren Sitzungsziel im eigenen Einflussbereich. Schweizer Rechtschreibung (ss). Max. 3 Sätze.';
-      const aiTxt=await callProtaAI(sys,msgs,()=>localFb);
-      if(aiTxt.indexOf('„')>=0&&ortCheckGoalQuality(t).ok){ortGoal=t;ortGoalValid=true;}
-      ortThinking=false;ortChat.push({role:'mod',txt:aiTxt});openReflectingTeam();
-    };
-    const cb=document.getElementById('ortConfirmGoalB');
-    if(cb)cb.onclick=async()=>{
-      ortRtSub=1;ortRtLines=buildOrtDiscussion(1);ortRtIdx=1;ortPhase='rt_talk';openReflectingTeam();
-      const transcript=ortChat.map(m=>(m.role==='mod'?'Interviewer: ':'Klient: ')+m.txt).join('\n');
-      const sys='Du erzeugst Teil 1 des Reflecting Teams (8 Stimmen, NUR Farbnamen: Weiss, Rot, Cyan, Magenta, Grün, Blau, Yellow, Schwarz – ohne Titel!). Jede Stimme spricht 2 Sätze im Konjunktiv über konkrete Aussagen aus dem Gespräch (Ziel: "'+ortGoal+'"), ohne Ratschläge oder Brillen-Erklärungen. Format exakt 8 Zeilen: FARBE: Text';
-      const raw=await callProtaAI(sys,[{role:'user',content:transcript}],()=>'');
-      if(raw){
-        const parsed=new Array();
-        raw.split('\n').forEach(ln=>{
-          const m=ln.match(/^(Rot|Blau|Magenta|Schwarz|Weiss|Grün|Yellow|Cyan)\s*:\s*(.+)$/i);
-          if(m){const p=ortColorNames.findIndex(x=>x.toLowerCase()===m.at(1).toLowerCase());if(p>0)parsed.push({pol:p,name:ortColorNames.at(p),col:poleCols.at(p),txt:m.at(2)});}
-        });
-        if(parsed.length>=4){ortRtLines=parsed;if(ortPhase==='rt_talk')openReflectingTeam();}
-      }
-    };
+      +'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px"><b style="color:#38bdf8">Gespräch · Runde '+ortRound+'</b><button id="ortBackCubeB" class="tbtn" style="padding:3px 8px;font-size:11.5px!important">◈ Resilienz-Würfel</button></div>'
+      +'<div style="font-size:11.5px;color:#cbd5e1;background:#0f172a;padding:6px 9px;border-radius:7px"><b>Fokus:</b> '+ortGoalText+'</div>'
+      +'<div id="ortLogBox" style="display:flex;flex-direction:column;gap:7px;max-height:44dvh;overflow-y:auto">'+logHtml+'</div>'
+      +'<div style="display:flex;gap:6px"><textarea id="ortMsgInp" rows="2" style="flex:1;background:#0f172a;color:#f8fafc;border:1px solid #475569;border-radius:8px;padding:7px;font-size:14px" placeholder="Deine Antwort …"></textarea><button id="ortSendB" class="tbtn on">Senden</button></div>'
+      +(canHand?'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;padding-top:4px;border-top:1px solid #334155"><button id="ortDirectCloseB" class="tbtn">Zum Schluss-Abgleich →</button><button id="ortToRtB" class="tbtn on">▶ Eindrücke der 8 Farben anhören →</button></div>':'')
+      +'</div></div>';
+    bindOrtTalkEvents();
     return;
   }
   if(ortPhase==='rt_talk'){
-    const vis=ortRtLines.slice(0,ortRtIdx);let cards='';
-    vis.forEach(r=>{
-      cards+='<div class="rtCard" style="border:2px solid '+r.col+';border-left-width:6px">'
-        +'<div style="display:flex;align-items:center;gap:6px"><span style="width:11px;height:11px;border-radius:50%;background:'+r.col+';border:1px solid #fff"></span><b style="color:#f8fafc">'+r.name+'</b></div>'
-        +'<div>'+r.txt+'</div></div>';
-    });
-    const subLbl=ortRtSub===1?'Teil 1: Erste Eindrücke (8 Stimmen)':'Teil 2: Dialog & Bekräftigung untereinander';
-    const nextBtn=ortRtIdx<ortRtLines.length?'<button id="ortNextVoiceB" class="tbtn">Nächste Stimme →</button>':(ortRtSub===1?'<button id="ortSub2B" class="tbtn on">Teil 2: Team-Dialog untereinander →</button>':'<button id="ortBackIsB" class="tbtn on">Zurück zu Rolle 9 (IS) →</button>');
-    body.innerHTML='<div class="pkWrap"><div class="pkCard" style="display:flex;flex-direction:column;gap:8px">'
-      +'<div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px">'
-      +'<b style="color:#38bdf8">2. Reflecting Team (Runde '+ortRound+' · '+subLbl+' · '+ortRtIdx+'/'+ortRtLines.length+')</b>'
-      +'<button id="ortEndRtB" class="tbtn warn">■ Zurück ins IS</button></div>'
-      +'<div style="font-size:11.5px;color:#cbd5e1">Die acht Reflektoren sprechen im Konjunktiv untereinander über das Gehörte (Ziel: „'+ortGoal+'“). Du hörst in Ruhe zu.</div>'
-      +'<div style="display:flex;flex-direction:column;gap:7px">'+cards+'</div>'
-      +'<div style="display:flex;justify-content:flex-end;gap:8px">'+nextBtn+'</div></div></div>';
-    document.getElementById('ortEndRtB').onclick=()=>{ortPhase='is_return';openReflectingTeam();};
+    const cards=ortRtLines.slice(0,ortRtIdx).map(r=>'<div class="rtCard" style="border:2px solid '+r.col+';border-left-width:6px"><div style="display:flex;align-items:center;gap:6px"><span style="width:11px;height:11px;border-radius:50%;background:'+r.col+';border:1px solid #fff"></span><b style="color:#f8fafc">'+r.name+'</b></div><div>'+r.txt+'</div></div>').join('');
+    const navHtml=ortRtLines.length===0?'<button id="ortRetryRtB" class="tbtn on">↻ Erneut abrufen</button>':(ortRtIdx<ortRtLines.length?'<button id="ortNextVoiceB" class="tbtn">Nächste Farbe →</button>':(ortRtSub===1?'<button id="ortSub2B" class="tbtn on">Dialog untereinander fortsetzen →</button>':'<button id="ortBackIsB" class="tbtn on">Zurück ins Gespräch →</button>'));
+    body.innerHTML='<div class="pkWrap"><div class="pkCard" style="display:flex;flex-direction:column;gap:8px"><div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:6px"><b style="color:#38bdf8">Reflecting Team · Runde '+ortRtSub+'</b><button id="ortEndRtB" class="tbtn">Zurück ins Gespräch</button></div>'+(ortRetryInfo?'<div style="font-size:12.5px;color:#fbbf24">'+ortRetryInfo+'</div>':'')+'<div style="display:flex;flex-direction:column;gap:7px">'+cards+'</div><div style="display:flex;justify-content:flex-end;gap:8px">'+navHtml+'</div></div></div>';
+    document.getElementById('ortEndRtB').onclick=()=>{ortPhase='is_talk';openReflectingTeam();};
+    const rrb=document.getElementById('ortRetryRtB');if(rrb)rrb.onclick=()=>{ortPhase='is_talk';openReflectingTeam();};
     const nv=document.getElementById('ortNextVoiceB');if(nv)nv.onclick=()=>{ortRtIdx++;openReflectingTeam();};
     const s2b=document.getElementById('ortSub2B');if(s2b)s2b.onclick=async()=>{
-      const prevLines=ortRtLines.slice();
-      ortRtSub=2;ortRtLines=buildOrtDiscussion(2);ortRtIdx=1;openReflectingTeam();
-      const prevTxt=prevLines.map(r=>r.name+': '+r.txt).join('\n');
-      const sys='Du erzeugst Teil 2 des Reflecting Teams: Die 8 Farb-Stimmen (NUR Farbnamen: Weiss, Rot, Cyan, Magenta, Grün, Blau, Yellow, Schwarz – ohne Titel!) treten untereinander in einen wertschätzenden, neugierigen Dialog über ihre Eindrücke aus Teil 1 (Ziel: "'+ortGoal+'"). Jede Stimme bezieht sich ausdrücklich per Farbname auf eine andere Stimme aus Teil 1 (z.B. "Was Schwarz angesprochen hat, bringt mich auf..."), spricht ausschliesslich im Konjunktiv, gibt keine Ratschläge und nutzt Schweizer Rechtschreibung (ss). Format exakt 8 Zeilen: FARBE: Text (max. 2 Sätze pro Stimme).';
-      const raw=await callProtaAI(sys,[{role:'user',content:'Bisherige Stimmen aus Teil 1:\n'+prevTxt}],()=>'');
-      if(raw){
-        const parsed=new Array();
-        raw.split('\n').forEach(ln=>{
-          const m=ln.match(/^(Rot|Blau|Magenta|Schwarz|Weiss|Grün|Yellow|Cyan)\s*:\s*(.+)$/i);
-          if(m){const p=ortColorNames.findIndex(x=>x.toLowerCase()===m.at(1).toLowerCase());if(p>0)parsed.push({pol:p,name:ortColorNames.at(p),col:poleCols.at(p),txt:m.at(2)});}
-        });
-        if(parsed.length>=4){ortRtLines=parsed;if(ortPhase==='rt_talk'&&ortRtSub===2)openReflectingTeam();}
-      }
+      const prevTxt=ortRtLines.map(r=>r.name+': '+r.txt).join('\n');ortRtSub=2;ortRtLines=new Array();ortRtIdx=0;ortRetryInfo='Die Farben tauschen sich aus …';openReflectingTeam();
+      const raw=await callProtaAI(ortSystemPromptRT(2),[{role:'user',content:prevTxt}],att=>{ortRetryInfo='Verbindung wird wiederhergestellt (Versuch '+att+'/4) …';if(ortPhase==='rt_talk')openReflectingTeam();});
+      const parsed=parseRtResponse(raw);ortRetryInfo='';if(parsed.length>=4){ortRtLines=parsed;ortRtIdx=1;}if(ortPhase==='rt_talk')openReflectingTeam();
     };
-    const bi=document.getElementById('ortBackIsB');if(bi)bi.onclick=()=>{ortPhase='is_return';openReflectingTeam();};
-    if(ortRtIdx<ortRtLines.length)ortRtTimer=setTimeout(()=>{if(ortPhase==='rt_talk'){ortRtIdx++;openReflectingTeam();}},5600);
+    const bi=document.getElementById('ortBackIsB');if(bi)bi.onclick=()=>{ortRound++;ortChat.push({role:'mod',txt:'Willkommen zurück. Was von dem, was die acht Stimmen geteilt haben, hat für dich besonders gestimmt oder etwas in Bewegung gebracht?'});ortPhase='is_talk';openReflectingTeam();};
+    if(ortRtLines.length>0&&ortRtIdx<ortRtLines.length)ortRtTimer=setTimeout(()=>{if(ortPhase==='rt_talk'){ortRtIdx++;openReflectingTeam();}},5200);
     return;
   }
-  if(ortPhase==='is_return'){
-    body.innerHTML='<div class="pkWrap"><div class="pkCard" style="display:flex;flex-direction:column;gap:8px">'
-      +'<b style="color:#38bdf8">3. Rückkehr zu Rolle 9 (IS) · Eindruck &amp; Ziel-Abgleich</b>'
-      +'<div class="rtBubble"><b>Interviewer (Rolle 9):</b> Willkommen zurück im Gespräch. Lass dir einen Moment Zeit: Was von dem, was die acht Stimmen untereinander geteilt haben, hat bei dir besonders Eindruck hinterlassen? Und wie blickst du jetzt auf deine Ausgangslage und dein Ziel („'+ortGoal+'“)?</div>'
-      +'<textarea id="ortRefInp" rows="3" style="width:100%;box-sizing:border-box;background:#0f172a;color:#f8fafc;border:1px solid #475569;border-radius:8px;padding:8px;font-size:14px" placeholder="Was hat Eindruck gemacht, und was verändert sich in Bezug auf dein Ziel?"></textarea>'
-      +'<div style="display:flex;gap:8px;flex-wrap:wrap">'
-      +'<button id="ortMoreRtB" class="tbtn">↻ Weitere Runde ins Reflecting Team geben</button>'
-      +'<button id="ortToBdB" class="tbtn">◈ Auf dem Aufstellungs-Brett stellen</button>'
-      +'<button id="ortFinishB" class="tbtn on">✓ Sitzung abschliessen</button>'
-      +'</div></div></div>';
-    document.getElementById('ortMoreRtB').onclick=()=>{
-      const r=document.getElementById('ortRefInp').value.trim();
-      if(r){ortChat.push({role:'usr',txt:r});const chk=ortCheckGoalQuality(r);if(chk.ok)ortGoal=r;}
-      ortRound++;ortRtSub=1;ortRtLines=buildOrtDiscussion(1);ortRtIdx=1;ortPhase='rt_talk';openReflectingTeam();
-    };
-    document.getElementById('ortToBdB').onclick=()=>{document.getElementById('tabRtB').classList.remove('on');openAufstellung();};
-    document.getElementById('ortFinishB').onclick=()=>{
-      const r=document.getElementById('ortRefInp').value.trim();if(r)ortChat.push({role:'usr',txt:r});
-      ortPhase='is_close';openReflectingTeam();
-    };
-    return;
-  }
-  const lastUsr=ortChat.filter(m=>m.role==='usr').slice(-1).at(0);
-  const sumNote=lastUsr?(' Deine letzte Rückmeldung („'+lastUsr.txt.slice(0,140)+(lastUsr.txt.length>140?'…':'')+'“) zeigt, wie dein eigener Blick auf das Ziel („'+ortGoal+'“) in Bewegung gekommen ist.'):'';
-  body.innerHTML='<div class="pkWrap"><div class="pkCard" style="display:flex;flex-direction:column;gap:9px">'
-    +'<b style="color:#38bdf8">4. Schlusswort (Rolle 9) &amp; Anonyme Rückmeldung</b>'
-    +'<div class="rtBubble"><b>Interviewer (Rolle 9):</b> Ich fasse zum Abschluss noch einmal zusammen: Wir sind von deiner Ausgangslage zu deinem Ziel „'+ortGoal+'“ gegangen, und das Reflecting Team hat dir acht unterschiedliche Resonanzen dazu gespiegelt.'+sumNote+' Herzlichen Dank für dein Vertrauen und deine Offenheit.</div>'
-    +'<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span style="font-size:12.5px">Wie hilfreich war die Sitzung für dich?</span>'
-    +'<button class="tbtn ortStar" data-r="1">★ 1</button><button class="tbtn ortStar" data-r="2">★ 2</button><button class="tbtn ortStar" data-r="3">★ 3</button><button class="tbtn ortStar" data-r="4">★ 4</button><button class="tbtn ortStar" data-r="5">★ 5</button></div>'
-    +'<label style="display:flex;align-items:flex-start;gap:7px;font-size:12px;background:#0f172a;padding:8px;border-radius:8px;border:1px solid #475569">'
-    +'<input type="checkbox" id="ortShareChk"><span>Ich bin einverstanden, dass anonymisierte Qualitätsdaten (ohne Gesprächsinhalt oder Namen) zur Verbesserung von Rolle 9 genutzt werden.</span></label>'
-    +'<div style="display:flex;gap:8px;flex-wrap:wrap"><button id="ortSaveEndB" class="tbtn on">✓ Sitzung beenden &amp; Gesprächsdaten löschen</button></div>'
-    +'</div></div>';
-  body.querySelectorAll('.ortStar').forEach(b=>{
-    b.onclick=()=>{ortRating=+b.getAttribute('data-r');body.querySelectorAll('.ortStar').forEach(x=>x.classList.toggle('on',+x.getAttribute('data-r')<=ortRating));};
-  });
+  renderGasClose(body);
+}
+function renderGasClose(body){
+  let gasRows=resCubeScales.slice(1).filter(s=>resCubeState.at(s.id).dir!=='keep').map(s=>{
+    const st=resCubeState.at(s.id);
+    return '<div style="background:#0f172a;border:1px solid #38bdf8;border-radius:8px;padding:7px 9px"><div style="display:flex;justify-content:space-between;font-size:12.5px"><b>'+s.id+'. '+s.title+'</b><span style="color:#fbbf24">'+(st.dir==='more'?'Ziel: Mehr':'Ziel: Weniger')+' (Start: '+st.pre+'/9)</span></div><div style="display:flex;align-items:center;gap:8px;margin-top:4px"><span style="font-size:11px">1</span><input type="range" class="rcPostRng" data-id="'+s.id+'" min="1" max="9" step="1" value="'+st.post+'" style="flex:1;accent-color:#38bdf8"><span style="font-size:11px">9</span><span id="rcPostVal'+s.id+'" style="min-width:4.2em;text-align:center;font-weight:700;background:#1e293b;border-radius:4px;padding:1px 5px">'+st.post+'/9 (0)</span></div></div>';
+  }).join('')||'<div style="font-size:12.5px;color:#cbd5e1">Alle Bereiche standen auf „Beibehalten“. Unten kannst du dein Situationserleben (Skala 10) abgleichen.</div>';
+  body.innerHTML='<div class="pkWrap"><div class="pkCard" style="display:flex;flex-direction:column;gap:8px"><h2 style="margin:0;color:#38bdf8">Abschluss &amp; Ziel-Vergleich (GAS)</h2><p style="font-size:12.5px;color:#cbd5e1;margin:0">Du bist Experte für dein Leben: Bewerte jetzt für dich, wo du nach dem Gespräch stehst. Auch unveränderte Werte sind ein gültiges Ergebnis.</p>'+gasRows
+    +'<div style="background:#0f172a;border:1px solid #475569;border-radius:8px;padding:7px 9px"><div style="display:flex;justify-content:space-between;font-size:12.5px"><b>10. Situations-Einschätzung jetzt</b><span style="color:#94a3b8">Start: '+resSitPre+'/9</span></div><div style="display:flex;align-items:center;gap:8px;margin-top:4px"><span style="font-size:11px;color:#fca5a5">1 belastend</span><input type="range" id="rcSitPostRng" min="1" max="9" step="1" value="'+resSitPost+'" style="flex:1;accent-color:#38bdf8"><span style="font-size:11px;color:#86efac">9 belebend</span><span id="rcSitPostVal" style="min-width:4.2em;text-align:center;font-weight:700;background:#1e293b;border-radius:4px;padding:1px 5px">'+resSitPost+'/9 (0)</span></div></div>'
+    +'<div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap"><span style="font-size:12.5px">Wie hilfreich war die Sitzung?</span><button class="tbtn ortStar" data-r="1">★ 1</button><button class="tbtn ortStar" data-r="2">★ 2</button><button class="tbtn ortStar" data-r="3">★ 3</button><button class="tbtn ortStar" data-r="4">★ 4</button><button class="tbtn ortStar" data-r="5">★ 5</button></div>'
+    +'<textarea id="ortComInp" rows="2" style="width:100%;box-sizing:border-box;background:#0f172a;color:#f8fafc;border:1px solid #475569;border-radius:8px;padding:7px;font-size:13px" placeholder="Freiwilliger Kommentar (ohne Namen) …">'+ortComment+'</textarea>'
+    +'<label style="display:flex;align-items:flex-start;gap:7px;font-size:12px;background:#0f172a;padding:8px;border-radius:8px;border:1px solid #475569"><input type="checkbox" id="ortShareChk" checked><span>Anonyme Evaluation (nur Skalen-Differenz, Sterne &amp; Kommentar ohne Gesprächsverlauf) speichern.</span></label>'
+    +'<div style="display:flex;gap:8px;flex-wrap:wrap;justify-content:space-between"><button id="ortMoreRoundB" class="tbtn">← Weitere Gesprächsrunde</button><button id="ortSaveEndB" class="tbtn on">✓ Sitzung abschliessen &amp; Verlauf löschen</button></div></div></div>';
+  body.querySelectorAll('.rcPostRng').forEach(r=>{r.oninput=()=>{const id=+r.getAttribute('data-id'),v=+r.value,st=resCubeState.at(id),d=v-st.pre;st.post=v;document.getElementById('rcPostVal'+id).textContent=v+'/9 ('+(d>=0?'+':'')+d+')';};});
+  document.getElementById('rcSitPostRng').oninput=e=>{resSitPost=+e.target.value;const d=resSitPost-resSitPre;document.getElementById('rcSitPostVal').textContent=resSitPost+'/9 ('+(d>=0?'+':'')+d+')';};
+  body.querySelectorAll('.ortStar').forEach(b=>{b.onclick=()=>{ortRating=+b.getAttribute('data-r');body.querySelectorAll('.ortStar').forEach(x=>x.classList.toggle('on',+x.getAttribute('data-r')<=ortRating));};});
+  document.getElementById('ortMoreRoundB').onclick=()=>{ortPhase='is_talk';openReflectingTeam();};
   document.getElementById('ortSaveEndB').onclick=()=>{
-    const wantShare=document.getElementById('ortShareChk').checked;
-    const allTxt=ortChat.map(m=>m.txt).join(' ');
-    if(wantShare){
-      if(containsPiiHint(allTxt))alert('Schutz-Sperre aktiv: Im Text wurden mögliche Hinweise auf Namen/Kontaktdaten erkannt. Es erfolgt keine Speicherung.');
-      else{
-        const logs=JSON.parse(localStorage.getItem('prota_ort_anon')||'[]');
-        logs.push({ts:new Date().toISOString().slice(0,10),rating:ortRating,rounds:ortRound});
-        localStorage.setItem('prota_ort_anon',JSON.stringify(logs));
-        if(ortRating>=4){const lrn=JSON.parse(localStorage.getItem('prota_ort_learn')||'{}');lrn[ortLastTech]=(lrn[ortLastTech]||0)+1;localStorage.setItem('prota_ort_learn',JSON.stringify(lrn));}
-      }
-    }
-    ortPhase='is_intro';ortChat=new Array();ortNotes=new Array();ortTopic='';ortKeywords=new Array();ortGoal='';ortGoalValid=false;ortIsStep=0;ortThinking=false;ortRound=1;ortRtSub=1;ortRating=0;
-    document.getElementById('psyHub').style.display='none';
-    document.getElementById('homeMenu').classList.remove('hide');
+    ortComment=(document.getElementById('ortComInp').value||'').trim();
+    if(document.getElementById('ortShareChk').checked&&!containsPiiHint(ortComment)){const logs=JSON.parse(localStorage.getItem('prota_ort_eval')||'[]');logs.push({ts:new Date().toISOString().slice(0,10),rating:ortRating,sitPre:resSitPre,sitPost:resSitPost,deltas:resCubeState.slice(1).filter(x=>x.dir!=='keep').map(x=>({id:x.id,dir:x.dir,pre:x.pre,post:x.post})),comment:ortComment});localStorage.setItem('prota_ort_eval',JSON.stringify(logs));}
+    ortPhase='cube_init';ortChat=new Array();ortGoalText='';ortRound=1;ortRtSub=1;ortRating=0;ortComment='';resCubeState=resCubeScales.map(s=>s?{id:s.id,pre:5,dir:'keep',post:5}:null);resSitPre=5;resSitPost=5;document.getElementById('psyHub').style.display='none';document.getElementById('homeMenu').classList.remove('hide');
   };
 }
 document.getElementById('tabRtB').onclick=openReflectingTeam;
